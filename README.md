@@ -1,4 +1,5 @@
 # Cammi - CAM Toolpath Inspector & Simulator for FreeCAD
+<img width="960" height="540" alt="cammi_ui_960" src="https://github.com/user-attachments/assets/c171c6a4-5d7d-4b74-a2ae-3b7a1e69b32a" />
 
 **Cammi** (short for *CAM Inspector*) is a pre-post simulation and inspection addon for FreeCAD's CAM
 Workbench. It lets you visualize, analyze, and catch issues in toolpaths before sending G-code to a machine.
