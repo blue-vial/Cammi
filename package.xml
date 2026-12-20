@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>Cammi</name>
+  <description>See how hard your CAM toolpath works the tool: simulates the material removal of a CAM job and colors the path by removal rate, chip thickness, power and more, with graphs, playback, an issues list and a stock-vs-part check (beta).</description>
+  <version>0.1.0</version>
+  <date>2026-12-19</date>
+  <maintainer>blue-vial</maintainer>
+  <license file="LICENSE">LGPL-2.1-or-later</license>
+  <url type="repository" branch="main">https://github.com/blue-vial/Cammi</url>
+  <url type="bugtracker">https://github.com/blue-vial/Cammi/issues</url>
+  <url type="readme">https://github.com/blue-vial/Cammi/blob/main/README.md</url>
+  <icon>icons/cammi.png</icon>
+  <freecadmin>27.1.0</freecadmin>
+
+  <depend type="internal">CAM</depend>
+
+  <tag>CAM</tag>
+  <tag>simulation</tag>
+  <tag>toolpath</tag>
+  <tag>feeds and speeds</tag>
+  <tag>chip thickness</tag>
+
+  <content>
+    <other>
+      <name>Cammi</name>
+      <description>Adds a Cammi button to the CAM workbench's "Helpful Tools" toolbar, which opens the Cammi panel.</description>
+      <subdirectory>./</subdirectory>
+    </other>
+  </content>
+</package>

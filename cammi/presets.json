@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "note": "Cammi's built-in material presets. Estimates only: your own numbers (FreeCAD settings, Mod/Cammi/MyPresets) win. Units: mm, m/min, N/mm2. fz = chip thickness per tooth by tool diameter: [minimum, target].",
+  "materials": [
+    {
+      "name": "Aluminium 6061-T6",
+      "group": "Aluminium",
+      "tool_material": "carbide",
+      "freecad": ["Aluminum-6061-T6", "Aluminum-Generic"],
+      "vc": [100, 400],
+      "fz": {
+        "2": [0.004, 0.012],
+        "3": [0.005, 0.020],
+        "4": [0.006, 0.025],
+        "6": [0.008, 0.035],
+        "10": [0.012, 0.050],
+        "12": [0.015, 0.060]
+      },
+      "fz_threadmill": {
+        "1.19": [0.0019, 0.0038],
+        "1.57": [0.0025, 0.0051],
+        "1.98": [0.0032, 0.0063],
+        "2.36": [0.0038, 0.0076],
+        "3.17": [0.005, 0.0102],
+        "4.75": [0.005, 0.0213],
+        "6.35": [0.005, 0.0287],
+        "7.92": [0.005, 0.0437],
+        "9.52": [0.005, 0.0523],
+        "12.7": [0.005, 0.0698],
+        "15.88": [0.005, 0.0874],
+        "19.05": [0.005, 0.1049]
+      },
+      "source_threadmill": "Thread mills (single profile), chip per tooth at the cutting edge: Harvey Tool single form thread mills 414xx, wrought aluminium, uncoated (inch table converted to mm). It sits inside the ranges of SCT, RedLine and AMT. Minimum: 0.005 mm, the low end those tables share (half the target for tools under 3 mm).",
+      "kc11": 641,
+      "mc": 0.27,
+      "plunge": 0.5,
+      "source": "Chip thickness: between the router-style charts (Amana: 0.011 mm at 3.2 mm, 0.025 mm at 6.35 mm) and the machining-centre charts (UPenn: 0.025 mm at 3.2 mm, 0.05 mm at 6.35 mm), on the careful side for small machines; minimum about a third of the target. kc1.1 and mc: FreeCAD's Aluminum-Generic machining card. Surface speed: carbide, wide on purpose (small spindles run slow)."
+    }
+  ]
+}
