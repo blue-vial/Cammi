@@ -368,6 +368,17 @@ def _spread_thread(recs, cmds, external, radius, core=None):
                 r.volume, r.ae, r.ap, r.engage, r.edge = 0.0, 0.0, 0.0, 0.0, 1.0
 
 
+def _cutting(core):
+    """The names of the cutting moves (G1, G2, G3)."""
+    return core.LINE + core.ARC_CW + core.ARC_CCW
+
+
+def _cuts_without_feed(cmds, core):
+    """True when these commands cut, but none of the cutting moves has a feed above 0."""
+    cuts = [params for name, params in cmds if name in _cutting(core)]
+    return bool(cuts) and not any(params.get("F", 0.0) > 0 for params in cuts)
+
+
 def _command_seconds(cmds, radius, core, cell):
     """Roughly how long simulating takes up to each command (only for the progress bar)."""
     out, total, p = [], 0.0, [0.0, 0.0, 0.0]
@@ -453,6 +464,15 @@ def build_steps(doc, core, job_name=None):
             run_cmds, index_of = drill_cycles.expand(cmds, modes)
         todo.append((op.Label, cmds, run_cmds, index_of, tinfo, body, clear_h,
                      "External" in str(getattr(op, "ThreadType", ""))))
+    no_feed = [t for t in todo if _cuts_without_feed(t[2], core)]
+    if no_feed and len(no_feed) == len([t for t in todo if any(c[0] in _cutting(core) for c in t[2])]):
+        raise RuntimeError("The cutting moves have no feed rate, so Cammi cannot work out times or chip loads.\n\n"
+                           "Set the horizontal and vertical feed in the tool controller (%s), then open Cammi "
+                           "again." % ", ".join(sorted({t[4]["label"] for t in no_feed})))
+    if no_feed:
+        FreeCAD.Console.PrintWarning(
+            "Cammi: no feed rate in %s, so its moves take no time here. Set the feeds in the tool controller (%s).\n"
+            % (", ".join(t[0] for t in no_feed), ", ".join(sorted({t[4]["label"] for t in no_feed}))))
     costs = [_command_seconds(t[2], t[4]["cutter"].radius, core, cell) for t in todo]
     total = max(1e-9, sum(c[-1] for c in costs)) + 1.0          # 1 s: comparing with the part
     before = 0.0
@@ -473,7 +493,7 @@ def build_steps(doc, core, job_name=None):
         per_op.append((label, len(recs), sum(r.volume for r in recs), tinfo))
     if not records:
         raise RuntimeError("No cutting moves found.")
-    if any(r.feed <= 0 for r in records):
+    if not no_feed and any(r.feed <= 0 for r in records):
         FreeCAD.Console.PrintWarning(
             "Cammi: some cutting moves have feed 0. Set the feed in the "
             "tool controller.\n")

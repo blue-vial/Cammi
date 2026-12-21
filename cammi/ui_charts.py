@@ -45,6 +45,7 @@ def time_step(raw_minutes):
 # or forced ("Light" / "Dark").
 # They are checked again when FreeCAD's theme changes (Chart.changeEvent); nothing runs in between.
 CHART_THEME = "Auto"
+MIN_TOTAL = 1e-3             # minutes: the time axis is at least this long (never 0: moves without a feed take no time)
 LIGHT_THEME = {
     "BG": "#dadde0",      # chart background (also the first operation)
     "BAND": "#dfe2e5",    # every other operation (a bit lighter than the one before)
@@ -385,7 +386,7 @@ class Chart(QtWidgets.QWidget):
         self.minimum = None if minimum is None else np.asarray(minimum, dtype=float)
         self._lim_runs = self._runs(self.limits)
         self._min_runs = self._runs(self.minimum) if self.minimum is not None else []
-        self.total = total
+        self.total = total = max(float(total), MIN_TOTAL)
         self.limit = self._limit_at(self.cursor_t)
         self.label = label
         t0, t1 = (0.0, total) if was_full else self.view
@@ -753,6 +754,13 @@ class Chart(QtWidgets.QWidget):
         pix.setDevicePixelRatio(dpr)
         pix.fill(QtGui.QColor(BG))
         p = QtGui.QPainter(pix)
+        try:
+            self._draw_static(p, w, h, dpr)
+        finally:
+            p.end()                       # also after an error: Qt must not lose a picture that is still painted on
+        return pix
+
+    def _draw_static(self, p, w, h, dpr):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
         font = QtGui.QFont(self.font())
@@ -936,8 +944,6 @@ class Chart(QtWidgets.QWidget):
         p.drawText(QtCore.QRect(4, ty, left - 8, tag_h), QtCore.Qt.AlignCenter, "%.4g" % self.limit)
         p.setRenderHint(QtGui.QPainter.Antialiasing, False)
         p.setBrush(QtCore.Qt.NoBrush)
-        p.end()
-        return pix
 
     # ---- theme: follow FreeCAD's light or dark theme
     def _check_theme(self):

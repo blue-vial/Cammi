@@ -42,79 +42,37 @@ _anchor = None
 _on_limit = None
 _mode = "Auto"
 _colors = DARK
-_seen_on_screen = True     # False: the last Auto check could not look at the screen (FreeCAD was not active)
 _watch = None              # follows FreeCAD's theme and 3D background while the legend bar is shown (Auto)
 THEME_PARAMS = "User parameter:BaseApp/Preferences/MainWindow"   # FreeCAD: where the theme (style sheet) is stored
-THEME_RECHECK_MS = 500     # wait this long after a change, so the 3D view has its new background on screen
-
-
-def _view_brightness():
-    """Brightness (0..255) of what is really on the screen along the bottom edge of the 3D view (the
-    middle of four spots), or None if that cannot be read. (A picture of the 3D view itself is not used:
-    on some systems it comes out white.) The top is not used: the cards sit there."""
-    global _seen_on_screen
-    try:
-        parent, what = _find_parent()
-        if parent is None:
-            return None
-        # what is on the screen there is FreeCAD only while FreeCAD's window is the active one: with another
-        # program in front (a click elsewhere while Cammi starts) its colors were read (white
-        # text on a light view). Then the preferences decide, and it looks again once FreeCAD is active.
-        if QtWidgets.QApplication.activeWindow() is None or not parent.window().isActiveWindow():
-            _seen_on_screen = False
-            return None
-        w, h = parent.width(), parent.height()
-        if w < 80 or h < 80:
-            return None
-        screen = parent.screen() if hasattr(parent, "screen") else QtGui.QGuiApplication.primaryScreen()
-        origin = screen.geometry().topLeft()
-        values = []
-        for x in (12, w // 4, w // 2, (3 * w) // 4):
-            g = parent.mapToGlobal(QtCore.QPoint(x, h - 12))
-            pixmap = screen.grabWindow(0, g.x() - origin.x(), g.y() - origin.y(), 1, 1)
-            if pixmap.isNull():
-                continue
-            c = QtGui.QColor(pixmap.toImage().pixel(0, 0))
-            values.append(0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue())
-        if len(values) < 3 or all(v < 1 for v in values):      # nothing read, or all black: did not work
-            return None
-        values.sort()
-        _seen_on_screen = True
-        return values[len(values) // 2]
-    except Exception:
-        return None
+THEME_RECHECK_MS = 500     # wait this long after a change: a new theme changes many preferences at once
 
 
 _why = ""          # how Auto chose light or dark, for the Report view
 
 def _background_is_light():
-    """True / False: is the 3D view's background light? None if it cannot be found.
-    First looks at the picture of the 3D view itself; if that does not work, at the background colors
-    in FreeCAD's View preferences (with a gradient: the average)."""
+    """True / False: is the 3D view's background light? From the colors in FreeCAD's View preferences that it
+    draws the background with. (Not from the screen itself: macOS then asks the user whether FreeCAD may record
+    the screen.) None if it cannot be found."""
     import FreeCAD
     global _why
-    seen = _view_brightness()
-    if seen is not None:
-        _why = "3D view brightness %.0f of 255" % seen
-        return seen > 128
     try:
         group = FreeCAD.ParamGet(VIEW_PARAMS)
+        if group.GetBool("Simple", False):                  # one color
+            used = [("BackgroundColor", 0x1414A3FF)]
+        else:                                               # a gradient: between these two (and a middle one)
+            used = [("BackgroundColor2", 0x333365FF), ("BackgroundColor3", 0x9797AAFF)]
+            if group.GetBool("UseBackgroundColorMid", False):
+                used.append(("BackgroundColor4", 0x6F6F93FF))
         lights, names = [], []
-        for name in ("BackgroundColor", "BackgroundColor2", "BackgroundColor3", "BackgroundColor4"):
-            value = group.GetUnsigned(name, 1)           # 1 = not stored (no real color is 0x00000001)
-            if value == 1:
-                continue
+        for name, default in used:
+            value = group.GetUnsigned(name, default)
             r, g, b = (value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255
             lights.append(0.299 * r + 0.587 * g + 0.114 * b)
             names.append("%s #%02x%02x%02x" % (name, r, g, b))
-        if not lights:
-            return None
         _why = "3D background " + ", ".join(names)
         return sum(lights) / len(lights) > 128
     except Exception:
         return None
-
-
 
 
 def load_mode():
@@ -168,8 +126,7 @@ def colors():
 class _ThemeWatch(QtCore.QObject):
     """Auto style: look at the 3D background again when FreeCAD's theme or 3D background changes.
     Costs nothing in between: it only wakes up on a change of those preferences, or when the legend bar
-    gets a new Qt style or palette (LegendBar.changeEvent).
-    While a dialog is open (the Preferences window can cover the 3D view) it waits until it is closed."""
+    gets a new Qt style or palette (LegendBar.changeEvent)."""
 
     def __init__(self):
         super().__init__()
@@ -185,17 +142,10 @@ class _ThemeWatch(QtCore.QObject):
                 self._groups.append(group)
             except Exception:
                 pass
-        # FreeCAD's window becomes the active one again: look at the screen, if the last check could not
-        app = QtWidgets.QApplication.instance()
-        if app is not None and hasattr(app, "applicationStateChanged"):
-            app.applicationStateChanged.connect(self._on_state)
 
-    def _on_state(self, state):
-        if state == QtCore.Qt.ApplicationActive and not _seen_on_screen:
-            self.schedule()
-
-    def OnChange(self, group, name):          # called by FreeCAD when a preference in the group changes
-        if name.startswith("Background") or name in ("StyleSheet", "Theme", "OverlayActiveStyleSheet"):
+    def onChange(self, group, name):          # called by FreeCAD (this exact name) when a preference changes
+        if name.startswith("Background") or name in ("Simple", "UseBackgroundColorMid", "StyleSheet", "Theme",
+                                                     "OverlayActiveStyleSheet"):
             self.schedule()
 
     def schedule(self):
@@ -205,17 +155,10 @@ class _ThemeWatch(QtCore.QObject):
     def _recheck(self):
         if _mode != "Auto" or _card is None:
             return
-        if QtWidgets.QApplication.activeModalWidget() is not None:     # a dialog may cover the 3D view
-            self._timer.start(THEME_RECHECK_MS)
-            return
         set_mode("Auto")
 
     def stop(self):
         self._timer.stop()
-        try:
-            QtWidgets.QApplication.instance().applicationStateChanged.disconnect(self._on_state)
-        except Exception:
-            pass
         for group in self._groups:
             try:
                 group.Detach(self)
