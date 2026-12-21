@@ -2,8 +2,8 @@
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>Cammi</name>
   <description>Cammi (short for CAM Inspector) is a pre-post simulation and inspection addon for FreeCAD's CAM Workbench. It lets you visualize, analyze, and catch issues in toolpaths before sending G-code to a machine (beta).</description>
-  <version>0.1.0</version>
-  <date>2026-12-19</date>
+  <version>0.1.1</version>
+  <date>2026-12-21</date>
   <maintainer email="42918730+blue-vial@users.noreply.github.com">blue-vial</maintainer>
   <license file="LICENSE">LGPL-2.1-or-later</license>
   <url type="repository" branch="main">https://github.com/blue-vial/Cammi</url>
