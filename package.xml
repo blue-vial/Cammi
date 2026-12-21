@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no" ?>
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>Cammi</name>
-  <description>See how hard your CAM toolpath works the tool: simulates the material removal of a CAM job and colors the path by removal rate, chip thickness, power and more, with graphs, playback, an issues list and a stock-vs-part check (beta).</description>
+  <description>Cammi (short for CAM Inspector) is a pre-post simulation and inspection addon for FreeCAD's CAM Workbench. It lets you visualize, analyze, and catch issues in toolpaths before sending G-code to a machine (beta).</description>
   <version>0.1.0</version>
   <date>2026-12-19</date>
   <maintainer>blue-vial</maintainer>
