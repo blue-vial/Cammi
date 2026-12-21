@@ -48,16 +48,22 @@ probe are skipped, and the Issues tab says so.
 Requirements: FreeCAD 26.3 or newer with the CAM Workbench. Nothing else: Cammi uses only Python, numpy, Qt
 and Coin3D, which come with FreeCAD.
 
+### Addon Manager
+Cammi is not in the Addon Manager's list yet, but you can add it yourself:
+
+1. Open FreeCAD's preferences (**Edit > Preferences**, on macOS **FreeCAD > Preferences**) and choose
+   **Addon Manager**.
+2. Under **Custom repositories**, click the **+** button. Fill in the repository URL
+   `https://github.com/blue-vial/Cammi` and the branch `main`, then click **OK** twice.
+3. Open **Tools > Addon Manager**, search for **Cammi** and click **Install**.
+4. Restart FreeCAD.
+
 ### Manual installation
 1. Download this repository (**Code > Download ZIP**) and unzip it.
 2. Rename the folder to `Cammi` and put it in FreeCAD's `Mod` folder. To find that folder, type
    `App.getUserAppDataDir()` in FreeCAD's Python console (**View > Panels > Python console**); `Mod` is
    inside it. Make the `Mod` folder if it is not there yet.
 3. Restart FreeCAD.
-
-### Addon Manager
-Not listed yet. Once it is: **Tools > Addon Manager**, search for **Cammi**, click **Install**, restart
-FreeCAD.
 
 ---
 
