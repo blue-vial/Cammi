@@ -23,7 +23,7 @@
   <content>
     <other>
       <name>Cammi</name>
-      <description>Adds a Cammi button to the CAM workbench's "Helpful Tools" toolbar, which opens the Cammi panel.</description>
+      <description>Adds a small Cammi toolbar and a Cammi entry in the CAM menu to the CAM workbench, which open the Cammi panel.</description>
       <subdirectory>./</subdirectory>
     </other>
   </content>

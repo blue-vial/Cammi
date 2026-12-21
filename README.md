@@ -64,8 +64,8 @@ FreeCAD.
 
 1. Open a FreeCAD document containing a **CAM Job**.
 2. Switch to the **CAM Workbench**.
-3. In the **Helpful Tools** toolbar, click the **Cammi** button. The job is simulated (a few seconds for a
-   large job) and the panel opens.
+3. Click the **Cammi** button, after CAM's own toolbars (or **CAM > Cammi** in the menu). The panel opens and
+   the job is simulated: a few seconds, longer for a large job.
 4. Play, scrub, or step through the toolpath with the playback buttons. After a click inside the panel, the
    keyboard works too:
    - **Space:** Play / Pause
