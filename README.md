@@ -2,13 +2,14 @@
 
 ![Cammi in FreeCAD: a toolpath playing on the stock, colored by removal rate, with graphs and G-code](https://github.com/user-attachments/assets/c171c6a4-5d7d-4b74-a2ae-3b7a1e69b32a)
 
-**Cammi** (short for *CAM Inspector*) is a pre-post simulation and inspection addon for FreeCAD's CAM
+**Cammi**, short for *CAM Inspector*, is a pre-post simulation and inspection addon for FreeCAD's CAM
 Workbench. It lets you visualize, analyze, and catch issues in toolpaths before sending G-code to a machine.
 
 Cammi never changes your job or your G-code: it only reads them.
 
-> **Beta:** Cammi has been tested by its maker on a few jobs and one machine. Please report what works and
-> what doesn't on yours, in the [issues](https://github.com/blue-vial/Cammi/issues).
+> **Beta:** the main features work, but so far Cammi has only been tested by me, on a few jobs and one
+> machine (FreeCAD on Windows, and briefly on macOS). Check important results yourself before you run a job.
+> Please report what works and what doesn't on yours, in the [issues](https://github.com/blue-vial/Cammi/issues).
 
 ---
 
