@@ -43,7 +43,7 @@ probe are skipped, and the Issues tab says so.
 
 ## Installation
 
-Requirements: FreeCAD 27.1 or newer with the CAM Workbench. Nothing else: Cammi uses only Python, numpy, Qt
+Requirements: FreeCAD 26.3 or newer with the CAM Workbench. Nothing else: Cammi uses only Python, numpy, Qt
 and Coin3D, which come with FreeCAD.
 
 ### Manual installation

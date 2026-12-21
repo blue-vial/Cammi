@@ -10,7 +10,7 @@
   <url type="bugtracker">https://github.com/blue-vial/Cammi/issues</url>
   <url type="readme">https://github.com/blue-vial/Cammi/blob/main/README.md</url>
   <icon>icons/cammi.png</icon>
-  <freecadmin>27.1.0</freecadmin>
+  <freecadmin>26.3.0</freecadmin>
 
   <depend type="internal">CAM</depend>
 
