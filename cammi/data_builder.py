@@ -75,15 +75,17 @@ def _profile_from_shape(shape):
     radius = max(bb.XLength, bb.YLength) / 2.0
     if radius <= 0:
         return None
-    radii, heights = [], []
-    for k in range(41):
-        r = radius * 0.999 * k / 40.0
-        line = Part.makeLine(FreeCAD.Vector(cx + r, cy, bb.ZMax + 1.0),
-                             FreeCAD.Vector(cx + r, cy, bb.ZMin - 1.0))
-        zs = [v.Point.z for v in shape.section(line).Vertexes]
-        if zs:
-            radii.append(r)
-            heights.append(min(zs) - bb.ZMin)
+    # All the lines in one section: FreeCAD shows its own progress bar (status bar) for every section, which is
+    # slower than the section itself.
+    step = radius * 0.999 / 40.0
+    lines = [Part.makeLine(FreeCAD.Vector(cx + step * k, cy, bb.ZMax + 1.0),
+                           FreeCAD.Vector(cx + step * k, cy, bb.ZMin - 1.0)) for k in range(41)]
+    low = {}                                    # line number -> its lowest point on the tool
+    for v in shape.section(Part.makeCompound(lines)).Vertexes:
+        k = int(round((v.Point.x - cx) / step))
+        low[k] = min(low.get(k, v.Point.z), v.Point.z)
+    radii = [step * k for k in sorted(low)]
+    heights = [low[k] - bb.ZMin for k in sorted(low)]
     if len(radii) < 5:
         return None
     return radii, heights
@@ -366,10 +368,31 @@ def _spread_thread(recs, cmds, external, radius, core=None):
                 r.volume, r.ae, r.ap, r.engage, r.edge = 0.0, 0.0, 0.0, 0.0, 1.0
 
 
+def _command_seconds(cmds, radius, core, cell):
+    """Roughly how long simulating takes up to each command (only for the progress bar)."""
+    out, total, p = [], 0.0, [0.0, 0.0, 0.0]
+    per_mm = 25e-6 * core.stamp_cost(radius, cell) / cell + 0.9e-3        # cutting + measuring the engagement
+    for name, params in cmds:
+        q = [params.get(k, v) for k, v in zip("XYZ", p)]
+        total += 1e-4
+        if name in core.LINE or name in core.ARC_CW or name in core.ARC_CCW:
+            total += per_mm * max(math.dist(p, q), 3.0 * math.hypot(params.get("I", 0.0), params.get("J", 0.0))
+                                  if name not in core.LINE else 0.0)
+        p = q
+        out.append(total)
+    return out
+
+
 def build_data(doc, core, job_name=None):
-    """Read the job and simulate every operation. Returns a namespace with
-    job, sim, records, per_op, skipped, cell. Raises RuntimeError with a
-    message for the user when it cannot."""
+    """build_steps in one go: returns the data."""
+    return core.finish(build_steps(doc, core, job_name))
+
+
+def build_steps(doc, core, job_name=None):
+    """Read the job and simulate every operation, a little at a time: a generator that yields (how far 0..1,
+    what it is doing) and returns a namespace with job, sim, records, per_op, skipped, cell. Raises RuntimeError
+    with a message for the user when it cannot. The operations and tools are read before the first yield, so
+    changing them while it runs does not mix two versions of the job."""
     jobs = [o for o in doc.Objects
             if hasattr(o, "Operations") and hasattr(o, "Stock")]
     if job_name:
@@ -403,6 +426,7 @@ def build_data(doc, core, job_name=None):
                              1.0, cell=cell)
     records, per_op, skipped = [], [], []
     op_cmds, all_cmds = {}, []
+    todo = []                                   # what to simulate: read from FreeCAD first, cut after that
     for op in job.Operations.Group:
         if not getattr(op, "Active", True):
             continue
@@ -427,13 +451,26 @@ def build_data(doc, core, job_name=None):
         if drill_cycles.has_cycles(cmds):          # canned drilling cycles into plain moves
             modes = [(getattr(c, "Annotations", None) or {}).get("RetractMode") for c in op.Path.Commands]
             run_cmds, index_of = drill_cycles.expand(cmds, modes)
-        recs = sim.run(run_cmds, op.Label, cutter=tinfo["cutter"], info=tinfo, body=body,
-                       cut_h=clear_h, index_of=index_of)
+        todo.append((op.Label, cmds, run_cmds, index_of, tinfo, body, clear_h,
+                     "External" in str(getattr(op, "ThreadType", ""))))
+    costs = [_command_seconds(t[2], t[4]["cutter"].radius, core, cell) for t in todo]
+    total = max(1e-9, sum(c[-1] for c in costs)) + 1.0          # 1 s: comparing with the part
+    before = 0.0
+    for (label, cmds, run_cmds, index_of, tinfo, body, clear_h, external), cost in zip(todo, costs):
+        steps = sim.run_steps(run_cmds, label, cutter=tinfo["cutter"], info=tinfo, body=body,
+                              cut_h=clear_h, index_of=index_of)
+        while True:
+            try:
+                at = next(steps)
+            except StopIteration as e:
+                recs = e.value
+                break
+            yield (before + cost[int(at)]) / total, label
+        before += cost[-1]
         if tinfo.get("approximate"):
-            _spread_thread(recs, cmds, "External" in str(getattr(op, "ThreadType", "")), tinfo["cutter"].radius,
-                           core)
+            _spread_thread(recs, cmds, external, tinfo["cutter"].radius, core)
         records += recs
-        per_op.append((op.Label, len(recs), sum(r.volume for r in recs), tinfo))
+        per_op.append((label, len(recs), sum(r.volume for r in recs), tinfo))
     if not records:
         raise RuntimeError("No cutting moves found.")
     if any(r.feed <= 0 for r in records):
@@ -448,6 +485,7 @@ def build_data(doc, core, job_name=None):
                                  core=core, commands=op_cmds,
                                  all_commands=all_cmds, machine=_read_machine(job),
                                  doc=doc, material=material)
+    yield before / total, "comparing with the part"
     _compare_with_part(data)
     return data
 

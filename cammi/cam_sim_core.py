@@ -240,25 +240,36 @@ def _simplify(pts, tol):
     (Douglas-Peucker). pts: list of (x, y, z). Returns a list of indices to keep."""
     keep = [0, len(pts) - 1]
     stack = [(0, len(pts) - 1)]
+    pts = np.asarray(pts, dtype=float)
     while stack:
         i, j = stack.pop()
         if j - i < 2:
             continue
-        a, b = np.asarray(pts[i]), np.asarray(pts[j])
-        mid = np.asarray(pts[i + 1:j])
+        a, b = pts[i], pts[j]
+        mid = pts[i + 1:j]
         ab = b - a
         l2 = float(ab @ ab)
         if l2 < 1e-18:
-            dd = np.linalg.norm(mid - a, axis=1)
+            off = mid - a
         else:
-            t = np.clip((mid - a) @ ab / l2, 0.0, 1.0)
-            dd = np.linalg.norm(mid - (a + t[:, None] * ab), axis=1)
+            t = np.minimum(np.maximum((mid - a) @ ab / l2, 0.0), 1.0)
+            off = mid - (a + t[:, None] * ab)
+        dd = np.sqrt((off * off).sum(axis=1))
         k = int(np.argmax(dd))
         if dd[k] > tol:
             m = i + 1 + k
             keep.append(m)
             stack += [(i, m), (m, j)]
     return sorted(set(keep))
+
+
+def finish(steps):
+    """Run a generator to its end; returns what it returns."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as e:
+            return e.value
 
 
 def _dist(a, b):
@@ -269,6 +280,11 @@ def _lerp(a, b, t):
     return (a[0] + (b[0] - a[0]) * t,
             a[1] + (b[1] - a[1]) * t,
             a[2] + (b[2] - a[2]) * t)
+
+
+def stamp_cost(radius, cell):
+    """About how long one stamp of a tool takes, compared with a very small tool: a big tool covers more cells."""
+    return 1.0 + (2.0 * radius / cell) ** 2 / 7000.0
 
 
 def line_points(p0, p1, seg_len):
@@ -472,6 +488,7 @@ def find_violations(records, values, limit, gap=2):
 # short ones (a 0.2 mm plunge, for example) show their real, much higher removal rate instead of being
 # averaged with the cut that follows. On a test job: highest removal rate 1517 -> 3945 mm3/min.
 ONE_PIECE_PER_COMMAND = False
+JUMP_MIN = 128          # pieces: a jump forward uses a saved copy of the stock when that skips at least this many
 
 
 class HeightGridSim:
@@ -487,8 +504,8 @@ class HeightGridSim:
         cutter     : a Cutter for a non-flat tool (default: flat endmill of
                      tool_diameter). run() can switch the cutter per operation.
         snap_every : save a copy of the stock every this many pieces, so
-                     the replay can jump around quickly (it thins itself
-                     out when there are more than max_snaps copies). The copies are
+                     the replay can jump around quickly. At most max_snaps copies are kept:
+                     with more, the one that is the least work to cut again goes. The copies are
                      packed (zlib): a stock grid is mostly flat; 0.1 mm on a 126 x 90 mm
                      stock, 54 copies: 10 MB instead of 490 MB, 20 ms to pack one.
         """
@@ -528,6 +545,7 @@ class HeightGridSim:
         self.tiles = {}          # (tile row, tile column) -> [lo, hi] arrays (K, TILE, TILE), float32
         self.layered = None      # bool grid: True where a tile keeps the pieces (None until the first tile)
         self.snapshots = []
+        self._work = 0.0         # cutting done so far, in stamps of a small tool (see _cut_piece)
         self._take_snapshot(-1)
         # rows of the grid changed since the display last asked (for fast
         # partial redraws): None = nothing changed
@@ -572,21 +590,30 @@ class HeightGridSim:
             mask = inside & (sub > z + 1e-6)
             if not mask.any():
                 return 0.0
-            vol = float((sub[mask] - z).sum()) * c * c
+            was = sub[mask]
+            vol = float((was - z).sum()) * c * c
             if not modify:
                 return vol
-            self._note_deep(sub[mask], x, y, z)
+            self._note_deep(was, x, y, z)
             sub[mask] = z
         else:
-            bottom = z + self.cutter.height(np.sqrt(dist2))
-            mask = inside & (sub > bottom + 1e-6)
+            # the tool's shape only where material stands above its tip (no part of the tool is lower): for a
+            # big tool that is a thin crescent, not its whole circle
+            mask = inside & (sub > z + 1e-6)
             if not mask.any():
                 return 0.0
-            vol = float((sub[mask] - bottom[mask]).sum()) * c * c
+            was = sub[mask]
+            bottom = z + self.cutter.height(np.sqrt(dist2[mask]))
+            cut = was > bottom + 1e-6
+            if not cut.any():
+                return 0.0
+            was, bottom = was[cut], bottom[cut]
+            vol = float((was - bottom).sum()) * c * c
             if not modify:
                 return vol
-            self._note_deep(sub[mask], x, y, z)
-            sub[mask] = bottom[mask]
+            self._note_deep(was, x, y, z)
+            mask[mask] = cut
+            sub[mask] = bottom
         self.owner[iy0:iy1, ix0:ix1][mask] = self._tag
         if self._dy0 is None or iy0 < self._dy0:
             self._dy0 = iy0
@@ -911,17 +938,19 @@ class HeightGridSim:
         nx = self.nx
         jx = np.minimum(np.maximum(((qx - self.xmin) / c).astype(int), 1), nx - 2)
         jy = np.minimum(np.maximum(((qy - self.ymin) / c).astype(int), 1), self.ny - 2)
-        k = ((jy * nx + jx)[:, None] + self._off9[None, :]).ravel()
-        own = self.owner.ravel()[k]
-        lim = np.repeat(np.broadcast_to(np.asarray(level, dtype=float), qx.shape), 9) + ENGAGE_TOL
-        low = self.h.ravel()[k] <= lim
-        tags = np.unique(own[low & (own >= 0)])
-        if len(tags):
-            ahead = int(math.ceil(2.0 * self.r / self.seg_len)) + 1
-            tags = np.unique((tags[:, None] + np.arange(ahead + 1)[None, :]).ravel())
-            tags = tags[tags <= self._rec_count]
-        if not len(tags):
+        k = self._off9[:, None] + (jy * nx + jx)            # (9, points)
+        own = self.owner.ravel().take(k)
+        low = self.h.ravel().take(k) <= level + ENGAGE_TOL
+        first = set(own[low & (own >= 0)].tolist())         # (few: a set is quicker than np.unique)
+        if not first:
             return None
+        ahead = int(math.ceil(2.0 * self.r / self.seg_len)) + 1
+        tags = set()
+        for tag in first:
+            tags.update(range(tag, min(tag + ahead, self._rec_count) + 1))
+        if not tags:
+            return None
+        tags = np.array(sorted(tags), dtype=np.int64)
         ts = self._tag_start
         done = tags[tags < self._tags]
         p0 = p1 = None
@@ -951,13 +980,13 @@ class HeightGridSim:
         dx, dy = p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1]
         l2 = np.maximum(dx * dx + dy * dy, 1e-12)
         t = ((qx[:, None] - p0[None, :, 0]) * dx[None, :] + (qy[:, None] - p0[None, :, 1]) * dy[None, :]) / l2
-        t = np.clip(t, 0.0, 1.0)
+        t = np.minimum(np.maximum(t, 0.0), 1.0)
         ex = qx[:, None] - (p0[None, :, 0] + t * dx[None, :])
         ey = qy[:, None] - (p0[None, :, 1] + t * dy[None, :])
         dist = np.sqrt(ex * ex + ey * ey)
         zt = p0[None, :, 2] + t * (p1[None, :, 2] - p0[None, :, 2])
         bottom = np.full(dist.shape, np.inf)
-        ids = np.unique(ci)
+        ids = sorted(set(ci.tolist()))
         if len(ids) == 1:
             groups = [(self._cutters[int(ids[0])], slice(None))]
         else:
@@ -966,7 +995,7 @@ class HeightGridSim:
             d = dist[:, cols]
             b = zt[:, cols] + (0.0 if cu.flat else cu.height(d))
             bottom[:, cols] = np.where(d <= cu.radius, b, np.inf)
-        return bottom.min(axis=1) <= np.broadcast_to(np.asarray(level, dtype=float), qx.shape) + ENGAGE_TOL
+        return bottom.min(axis=1) <= level + ENGAGE_TOL
 
     def _grid_state(self, qx, qy, level):
         """For points (qx, qy), from the grid alone: (cleared, solid). cleared: the four cell centres
@@ -979,10 +1008,10 @@ class HeightGridSim:
         ix = np.minimum(np.maximum(((qx - self.xmin) / c - 0.5).astype(int), 0), nx - 2)
         iy = np.minimum(np.maximum(((qy - self.ymin) / c - 0.5).astype(int), 0), self.ny - 2)
         k = iy * nx + ix
-        hi4 = flat[k[:, None] + self._off4[None, :]].max(axis=1)
+        hi4 = flat.take(self._off4[:, None] + k).max(axis=0)
         jx = np.minimum(np.maximum(((qx - self.xmin) / c).astype(int), 1), nx - 2)
         jy = np.minimum(np.maximum(((qy - self.ymin) / c).astype(int), 1), self.ny - 2)
-        lo9 = flat[(jy * nx + jx)[:, None] + self._off9[None, :]].min(axis=1)
+        lo9 = flat.take(self._off9[:, None] + (jy * nx + jx)).min(axis=0)
         # outside the stock there is no material (the edge cells would otherwise be read again out there)
         out = ((qx < self.xmin) | (qx > self.xmin + nx * c) | (qy < self.ymin) | (qy > self.ymin + self.ny * c))
         return (hi4 <= lim) | out, (lo9 > lim) & ~out
@@ -1004,12 +1033,12 @@ class HeightGridSim:
         moves on (a ramp; < 0 going down): a point ahead is tested at the height the tool will have when it
         gets there, so material the tool climbs over does not count and material it sinks into does."""
 
-        def material(s):
+        def material(s, state=None):         # state: what _grid_state says there, when already known
             fwd = np.sqrt(np.maximum(r * r - s * s, 0.0))
             qx = x + fwd * d[0] + s * n[0]
             qy = y + fwd * d[1] + s * n[1]
             lv = self._ahead_level(level, rise, fwd) if rise != 0.0 else level
-            cleared, solid = self._grid_state(qx, qy, lv)
+            cleared, solid = state if state is not None else self._grid_state(qx, qy, lv)
             out = solid.copy()
             near = ~(cleared | solid)
             if near.any():
@@ -1026,7 +1055,7 @@ class HeightGridSim:
         if not cleared.any() and solid[N // 2 - 1:N // 2 + 1].all():
             self._spans = [(-r, r)]
             return 1.0, 2.0 * r          # material right across the tool (a slot): no need to look closer
-        e = material(s)
+        e = material(s, (cleared, solid))
         if not e.any():
             return None
         bounds = []                 # s where the material starts or ends, in order
@@ -1216,7 +1245,7 @@ class HeightGridSim:
         dist2 = ddx * ddx + ddy * ddy
         fwd = ddx * d[0] + ddy * d[1]
         front = fwd >= -0.5 * c
-        above = sub - self._ahead_level(z, rise, np.maximum(fwd, 0.0))
+        above = sub - (self._ahead_level(z, rise, np.maximum(fwd, 0.0)) if rise != 0.0 else z)
         inside = (dist2 <= R * R) & front
         ap = float(above[inside].max()) if inside.any() else 0.0
         widened = ap <= ENGAGE_TOL
@@ -1288,6 +1317,7 @@ class HeightGridSim:
         n = max(1, int(math.ceil(_dist(a, b) / step)))
         for k in range(1, n + 1):
             vol += self._stamp(*_lerp(a, b, k / n))
+        self._work += n * stamp_cost(self.r, self.cell)
         self._last_stamp = b
         return vol
 
@@ -1356,8 +1386,14 @@ class HeightGridSim:
         self.cutter = cutter
         self.r = cutter.radius
 
-    def run(self, commands, op_name="", cutter=None, info=None, body=None, cut_h=0.0, index_of=None):
-        """body: the holder / shank of this tool (a Body) to check against the stock, or None.
+    def run(self, *args, **kwargs):
+        """run_steps in one go: returns the records."""
+        return finish(self.run_steps(*args, **kwargs))
+
+    def run_steps(self, commands, op_name="", cutter=None, info=None, body=None, cut_h=0.0, index_of=None):
+        """Cut a list of commands, a little at a time: a generator that yields where it is (the number of the
+        command, with a fraction) and returns the records.
+        body: the holder / shank of this tool (a Body) to check against the stock, or None.
         cut_h: its cutting edge height (mm): cutting material above it is reported (0 = no check).
         index_of: for commands expanded from others (drilling cycles): the number of the command
         each one comes from, so pieces, rapids and hits point to the operation's own commands."""
@@ -1408,6 +1444,7 @@ class HeightGridSim:
                     self._check_rapid(op_name, p, new, cmd_i)
                 self.pos = new
                 self._last_stamp = None
+                yield k_cmd
                 continue
 
             if "F" in params:
@@ -1424,7 +1461,8 @@ class HeightGridSim:
                 continue
 
             self._move_low = min(q[2] for q in pts)   # a ramp going down ends here: no deeper
-            for a, b in zip(pts[:-1], pts[1:]):
+            for k_pt, (a, b) in enumerate(zip(pts[:-1], pts[1:])):
+                yield k_cmd + k_pt / len(pts)
                 if cur["feed"] is not None and cur["feed"] != self.feed:
                     flush()
                 length = _dist(a, b)
@@ -1517,7 +1555,12 @@ class HeightGridSim:
         tiles = [(key, t[0].shape[0], t[2], zlib.compress(t[0].tobytes() + t[1].tobytes(), 1))
                  for key, t in self.tiles.items()]
         self.snapshots.append((rec_no, zlib.compress(self.h.astype(np.float32).tobytes(), 1),
-                               zlib.compress(self.owner.tobytes(), 1), tiles))
+                               zlib.compress(self.owner.tobytes(), 1), tiles, self._work))
+        while len(self.snapshots) > self.max_snaps and len(self.snapshots) > 2:
+            # never the first one (nothing cut yet) or the last one
+            work = [sn[4] for sn in self.snapshots]
+            gaps = [work[k + 1] - work[k - 1] for k in range(1, len(work) - 1)]
+            del self.snapshots[1 + gaps.index(min(gaps))]
 
     def _restore_tiles(self, sn):
         self.tiles = {}
@@ -1536,10 +1579,6 @@ class HeightGridSim:
         h = np.frombuffer(zlib.decompress(sn[1]), dtype=np.float32).reshape(self.ny, self.nx)
         own = np.frombuffer(zlib.decompress(sn[2]), dtype=np.int32).reshape(self.ny, self.nx)
         return h, own
-        if len(self.snapshots) > self.max_snaps:
-            self.snap_every *= 2
-            self.snapshots = [sn for sn in self.snapshots
-                              if sn[0] == -1 or (sn[0] + 1) % self.snap_every == 0]
 
     def take_dirty(self):
         """Rows (y0, y1) changed since the last call, or None. Resets."""
@@ -1563,12 +1602,12 @@ class HeightGridSim:
 
     def goto_record(self, records, i):
         """Make the stock look like it does right after record number i
-        (-1 = nothing cut yet). Goes forward cheaply; going backward starts
-        from the nearest saved copy."""
+        (-1 = nothing cut yet). A small step forward cuts the pieces in between; going
+        backward, or a jump forward past a saved copy, starts from the nearest saved copy."""
         i = max(-1, min(len(records) - 1, i))
-        if i < self.cur_rec:
-            best = max((sn for sn in self.snapshots if sn[0] <= i),
-                       key=lambda sn: sn[0])
+        best = max((sn for sn in self.snapshots if sn[0] <= i),
+                   key=lambda sn: sn[0])
+        if i < self.cur_rec or best[0] - self.cur_rec >= JUMP_MIN:
             self.h[:], self.owner[:] = self.snapshot_arrays(best)
             self._restore_tiles(best)
             self.cur_rec = best[0]
@@ -1686,6 +1725,44 @@ def self_test():
     ok = same_h and same_owner and same_back and empty
     print("%-4s 7. replay matches the original run (%s %s %s %s)" %
           ("OK" if ok else "FAIL", same_h, same_owner, same_back, empty))
+    results.append(ok)
+
+    # Test 7b: a long jump forward starts from a saved copy (few pieces cut again) and gives the same stock.
+    sim_b = HeightGridSim(0, 0, 40, 40, 6.0, D, snap_every=16)
+    recs = sim_b.run([("G0", {"X": 5, "Y": 5, "Z": 8}), ("G1", {"Z": 5, "F": FEED})]
+                     + [("G1", {"X": 35 if k % 2 == 0 else 5, "Y": 5 + 3 * k, "F": FEED}) for k in range(6)])
+    end_h, end_owner = sim_b.h.copy(), sim_b.owner.copy()
+    sim_b.goto_record(recs, -1)
+    n_cut, plain = [0], sim_b.apply_record
+
+    def counted(rec, tag):
+        n_cut[0] += 1
+        plain(rec, tag)
+    sim_b.apply_record = counted
+    sim_b.goto_record(recs, len(recs) - 1)
+    ok = (len(recs) > JUMP_MIN + 16 and n_cut[0] < 16 and float(np.abs(sim_b.h - end_h).max()) < 1e-5
+          and bool((sim_b.owner == end_owner).all()))
+    print("%-4s 7b. a jump forward uses a saved copy (%d of %d pieces cut again)" %
+          ("OK" if ok else "FAIL", n_cut[0], len(recs)))
+    results.append(ok)
+
+    # Test 7c: never more than max_snaps saved copies; the first (nothing cut) and the last stay, the big tool's
+    # copies are kept closer together than the small tool's, and jumping still gives the right stock.
+    sim_b = HeightGridSim(0, 0, 40, 40, 6.0, D, snap_every=4, max_snaps=12)
+    zigzag = [("G1", {"X": 35 if k % 2 == 0 else 5, "Y": 5 + 3 * k, "F": FEED}) for k in range(6)]
+    recs = sim_b.run([("G0", {"X": 5, "Y": 5, "Z": 8}), ("G1", {"Z": 5, "F": FEED})] + zigzag,
+                     cutter=Cutter(20.0, "bull", corner_radius=0.2))
+    n_big = len(recs)
+    recs += sim_b.run([("G0", {"X": 5, "Y": 5, "Z": 8}), ("G1", {"Z": 4, "F": FEED})] + zigzag, cutter=Cutter(2.0))
+    end_h = sim_b.h.copy()
+    at = [sn[0] for sn in sim_b.snapshots]
+    big = sum(1 for k in at if 0 <= k < n_big)
+    sim_b.goto_record(recs, n_big // 2)
+    sim_b.goto_record(recs, len(recs) - 1)
+    ok = (len(at) == 12 and at[0] == -1 and at == sorted(at) and at[-1] >= len(recs) - 4
+          and big > 2 * (len(at) - 1 - big) and float(np.abs(sim_b.h - end_h).max()) < 1e-5)
+    print("%-4s 7c. at most 12 saved copies (%d: %d for the big tool, %d for the small one)" %
+          ("OK" if ok else "FAIL", len(at), big, len(at) - 1 - big))
     results.append(ok)
 
     # Test 8: the "changed rows" report must cover every cell that changed.

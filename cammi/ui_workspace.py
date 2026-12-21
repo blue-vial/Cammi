@@ -5,6 +5,7 @@
 # When the panel opens, the simulation runs on the active document, the numbers go to the Report view
 # and the toolpath is drawn in the 3D view. When the panel closes, everything is removed again.
 
+import contextlib
 import time
 
 import FreeCADGui as Gui
@@ -29,9 +30,11 @@ _playback = None
 _stack = None
 _tabs = None
 _splitter = None
+_hints = None
 _token = None            # identifies the current panel (see open_workspace)
 _doc_name = None         # the document Cammi simulated
 _doc_watch = None        # closes Cammi when that document is closed
+_calculation = None      # the simulation that is running now (_Calculation), or None
 _last_run = None         # key numbers of the run shown now, for the comparison after Refresh (_run_numbers)
 
 
@@ -50,6 +53,8 @@ class _DocWatch:
             import FreeCAD
             FreeCAD.Console.PrintMessage("Cammi: the document '%s' is being closed, Cammi closes too.\n" % name)
             close_workspace()
+        elif name is not None and _calculation is not None and name == _calculation.doc_name:
+            _calculation.cancel()               # a Refresh was reading another document than the one shown
 
 
 def _watch_document(on):
@@ -182,8 +187,17 @@ def _place_dock(mw, dock, dock_width=0):
     dock.show()
 
 
-def open_workspace(state=None):
-    """Open the panel. state (optional) = what Refresh saved: position, graphs, limits, zoom."""
+def _new_content():
+    """The empty inside of the panel."""
+    content = QtWidgets.QWidget()
+    content.setFocusPolicy(QtCore.Qt.ClickFocus)      # a click gives the panel the keyboard focus
+    content_layout = QtWidgets.QVBoxLayout(content)
+    content_layout.setContentsMargins(4, 4, 4, 4)
+    return content
+
+
+def open_workspace():
+    """Open the panel."""
     global _token
     t_begin = time.perf_counter()
     mw = _main_window()
@@ -200,27 +214,226 @@ def open_workspace(state=None):
         _token = token
         dock.destroyed.connect(lambda *a, t=token: _cleanup() if t is _token else None)
 
-        content = QtWidgets.QWidget()
-        content.setFocusPolicy(QtCore.Qt.ClickFocus)      # a click gives the panel the keyboard focus
-        content_layout = QtWidgets.QVBoxLayout(content)
-        content_layout.setContentsMargins(4, 4, 4, 4)
-        dock.setWidget(content)
+        dock.setWidget(_new_content())
 
         _place_dock(mw, dock, _saved_dock_width())
         dock.installEventFilter(_WidthWatcher(dock))
     dock.show()
     dock.raise_()
     if is_new:
-        t_panel = time.perf_counter()
-        data = run_simulation()
+        global _calculation
+        _calculation = _Calculation(dock, t_begin)
+        _calculation.start()
+
+
+@contextlib.contextmanager
+def _in_document(name):
+    """The 3D drawings go into the view of the active document, and the legend into the view tab in front: make
+    that the document Cammi simulated while they are made (another one may have been opened during the
+    calculation), then go back to where the user was."""
+    import FreeCAD
+    now = FreeCAD.ActiveDocument.Name if FreeCAD.ActiveDocument is not None else None
+    if now == name:
+        yield
+        return
+    mw, window = _main_window(), None
+    mdi = mw.findChild(QtWidgets.QMdiArea)
+    if mdi is not None:
+        window = mdi.activeSubWindow() or mdi.currentSubWindow()
+    FreeCAD.setActiveDocument(name)
+    try:
+        Gui.getMainWindow().setActiveWindow(Gui.getDocument(name).ActiveView)
+    except Exception as e:
+        log.detail("Cammi: could not bring the 3D view to the front: %s\n" % e)
+    try:
+        yield
+    finally:
+        if now is not None and now in FreeCAD.listDocuments():
+            FreeCAD.setActiveDocument(now)
+            if window is not None:
+                mdi.setActiveSubWindow(window)
+
+
+class _Calculation(QtCore.QObject):
+    """Simulates the job and then fills the panel. In short slices on FreeCAD's own thread (FreeCAD's objects
+    must not be used from another one), so FreeCAD keeps working meanwhile. A job that is done within
+    FIRST_SLICE shows no progress bar at all (when the panel opens; a Refresh always shows it).
+    refresh = True: the panel keeps showing the results it has, with the progress bar in its playback row, until
+    the new ones are there; the panel itself stays, so its size does not change. Cancel keeps the old results."""
+
+    FIRST_SLICE = 0.5       # s
+    SLICE = 0.03            # s: longer = a little sooner done, but FreeCAD less smooth meanwhile
+
+    def __init__(self, dock, t_begin, refresh=False):
+        super().__init__(dock)
+        self.dock, self.t_begin, self.refresh = dock, t_begin, refresh
+        self.steps, self.box, self.doc_name = None, None, None
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self.timer.timeout.connect(self._tick)
+
+    @property
+    def running(self):
+        return self.steps is not None
+
+    def start(self):
+        self.t_panel = time.perf_counter()
+        self.doc_name, self.steps = simulation_steps()
+        if self.steps is None:
+            return
+        if self.refresh:
+            self._show(0.0, "reading the job")      # at once: the click on Refresh is seen to work
+            self.timer.start(20)                    # (time to draw it)
+            return
+        self._show_document()
+        self._work(self.FIRST_SLICE)
+
+    def _show_document(self):
+        """From now on the panel is about this document (closing it closes Cammi)."""
+        global _doc_name
+        _doc_name = self.doc_name
+        _watch_document(True)
+        _set_title(self.dock)
+
+    def stop(self):
+        """The panel is closing."""
+        self.timer.stop()
+        if self.steps is not None:
+            self.steps.close()
+            self.steps = None
+
+    def cancel(self):
+        """The Cancel button: a Refresh keeps the results that are shown, else the panel closes."""
+        if self.refresh:
+            self.stop()
+            self._hide()
+        else:
+            close_workspace()
+
+    def _tick(self):
+        if self.steps is not None:
+            self._work(self.SLICE)
+
+    def _work(self, seconds):
+        end = time.perf_counter() + seconds
+        try:
+            while True:
+                share, what = next(self.steps)
+                if time.perf_counter() >= end:
+                    break
+        except StopIteration as e:
+            self.steps = None
+            self._done(e.value)
+            return
+        except Exception as e:
+            self.steps = None
+            self._failed(e)
+            return
+        self._show(share, what)
+        self.timer.start(1)
+
+    def _make_box(self):
+        self.box = QtWidgets.QWidget()
+        self.label = None
+        self.bar = QtWidgets.QProgressBar()
+        self.bar.setRange(0, 100)
+        cancel = QtWidgets.QPushButton("Cancel")
+        cancel.setFocusPolicy(QtCore.Qt.NoFocus)            # the space bar stays play / pause
+        cancel.clicked.connect(lambda _=False: QtCore.QTimer.singleShot(0, self.cancel))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.bar, 1)
+        row.addWidget(cancel)
+        if self.refresh:
+            # in the playback row, in the place of the mouse hints: nothing else moves
+            cancel.setToolTip("Stop, and keep the results that are shown")
+            self.bar.setFormat("Refreshing %p%")
+            height = _playback.btn_refresh.height()
+            self.bar.setFixedHeight(min(height, self.bar.sizeHint().height()))
+            cancel.setFixedHeight(min(height, cancel.sizeHint().height()))
+            self.bar.setFixedWidth(180)
+            row.setContentsMargins(0, 0, 0, 0)
+            self.box.setLayout(row)
+            _playback.btn_refresh.setEnabled(False)
+            _hints.hide()
+            _playback.row.addWidget(self.box)
+            return
+        cancel.setToolTip("Stop calculating and close Cammi")
+        self.label = QtWidgets.QLabel()
+        self.bar.setMaximumWidth(420)
+        row.addStretch(1)
+        col = QtWidgets.QVBoxLayout(self.box)
+        col.setContentsMargins(12, 12, 12, 12)
+        col.addWidget(self.label)
+        col.addLayout(row)
+        col.addStretch(1)
+        self.dock.widget().layout().addWidget(self.box, 1)
+
+    def _show(self, share, what):
+        if self.box is None:
+            self._make_box()
+        text = "Calculating: %s" % what
+        if self.label is None:
+            if self.bar.toolTip() != text:
+                self.bar.setToolTip(text)
+        elif self.label.text() != text:
+            self.label.setText(text)
+        self.bar.setValue(max(self.bar.value(), int(100.0 * share)))      # (does nothing when it is the same)
+
+    def _hide(self):
+        if self.box is None:
+            return
+        self.box.hide()
+        self.box.setParent(None)
+        self.box.deleteLater()
+        self.box = None
+        if self.refresh:
+            _hints.show()
+            _playback.btn_refresh.setEnabled(True)
+
+    def _failed(self, error):
+        global _doc_name
+        self._hide()
+        if not self.refresh:
+            _doc_name = None
+            _watch_document(False)
+        if isinstance(error, RuntimeError):         # a message for the user (build_steps)
+            QtWidgets.QMessageBox.information(None, "Cammi", str(error))
+        else:
+            import FreeCAD
+            import traceback
+            FreeCAD.Console.PrintError("Cammi: the simulation failed:\n%s\n" % "".join(
+                traceback.format_exception(type(error), error, error.__traceback__)))
+
+    def _done(self, data):
         t_sim = time.perf_counter()
-        _set_title(dock)
-        if data is not None:
-            show_path(data)
-            t_path = time.perf_counter()
-            _add_controls(dock, data, state)
-            t_end = time.perf_counter()
-            _print_startup_times(t_begin, t_panel, t_sim, t_path, t_end)
+        self.dock.setUpdatesEnabled(False)          # the old and new contents change places in one go
+        try:
+            with _in_document(self.doc_name):
+                state = self._empty_panel() if self.refresh else self._hide()
+                report_simulation(data, t_sim - self.t_panel)
+                show_path(data)
+                t_path = time.perf_counter()
+                _add_controls(self.dock, data, state)
+        finally:
+            self.dock.setUpdatesEnabled(True)
+        _print_startup_times(self.t_begin, self.t_panel, t_sim, t_path, time.perf_counter())
+
+    def _empty_panel(self):
+        """Refresh: take the old results out of the panel and the 3D view. Returns what to keep: position,
+        graphs, limits, zoom and speed, as they are at this moment."""
+        state = _panel_state()
+        old = self.dock.widget()
+        focus = QtWidgets.QApplication.focusWidget()
+        had_focus = focus is not None and (focus is old or old.isAncestorOf(focus))
+        _cleanup()
+        self.dock.setWidget(_new_content())
+        old.hide()
+        old.deleteLater()
+        if had_focus:
+            self.dock.widget().setFocus()
+        self._show_document()
+        return state
 
 
 def _set_title(dock):
@@ -360,10 +573,8 @@ def _print_startup_times(t_begin, t_panel, t_sim, t_path, t_end):
            t_end - t_path, ms_colors))
 
 
-def refresh_workspace():
-    """Read the job and simulate again, and keep position, graphs, limits, zoom and speed."""
-    if _find_dock() is None:
-        return
+def _panel_state():
+    """What Refresh keeps: position, graphs, limits, zoom, speed, tabs, and the numbers of this run."""
     state = {}
     if _stack is not None:
         state["stack"] = _stack.get_state()
@@ -375,14 +586,23 @@ def refresh_workspace():
         state["splitter"] = _splitter.sizes()
     if _last_run is not None:
         state["run"] = _last_run
-    close_workspace()
-    open_workspace(state)
+    return state
 
 
-def run_simulation():
-    """Read the CAM job, simulate it, print the numbers in the Report view.
-    Returns the data, or None if it could not be done."""
-    import time
+def refresh_workspace():
+    """Read the job and simulate again. The panel keeps showing the old results until the new ones are there, and
+    keeps position, graphs, limits, zoom and speed."""
+    global _calculation
+    dock = _find_dock()
+    if dock is None or _playback is None or (_calculation is not None and _calculation.running):
+        return
+    _calculation = _Calculation(dock, time.perf_counter(), refresh=True)
+    _calculation.start()
+
+
+def simulation_steps():
+    """(name of the active document, its simulation to be run bit by bit: data_builder.build_steps), or
+    (None, None) if it cannot start."""
     import FreeCAD
     try:
         from cammi import cam_sim_core, data_builder
@@ -391,21 +611,17 @@ def run_simulation():
             None, "Cammi",
             "A Cammi file could not be loaded:\n%s\n\n"
             "Are cam_sim_core.py and data_builder.py both inside the cammi folder?" % e)
-        return None
+        return None, None
     doc = FreeCAD.ActiveDocument
     if doc is None:
         QtWidgets.QMessageBox.information(None, "Cammi", "No document is open.")
-        return None
-    t0 = time.perf_counter()
-    try:
-        data = data_builder.build_data(doc, cam_sim_core)
-    except RuntimeError as e:
-        QtWidgets.QMessageBox.information(None, "Cammi", str(e))
-        return None
-    seconds = time.perf_counter() - t0
-    global _doc_name
-    _doc_name = doc.Name
-    _watch_document(True)
+        return None, None
+    return doc.Name, data_builder.build_steps(doc, cam_sim_core)
+
+
+def report_simulation(data, seconds):
+    """Print the numbers in the Report view."""
+    from cammi import cam_sim_core, data_builder
     lines = data_builder.report_lines(data)
     log.detail("Cammi result (addon, core version %s):\n%s\n"
                "Cammi: reading the job and simulating took %.1f s.\n"
@@ -419,7 +635,6 @@ def run_simulation():
             if text.startswith(("SKIPPED", "note:")) and "profile check" not in text and text not in said:
                 said.add(text)
                 log.say("Cammi: " + text)
-    return data
 
 
 def show_path(data):
@@ -445,7 +660,7 @@ def show_path(data):
 def _add_controls(dock, data, state=None):
     """Fill the panel. Left: data column (tool card, values, position, time). Middle/right: the graphs with the
     playback row under them. The row also holds the buttons that show/hide the graphs."""
-    global _marker_view, _playback, _stack, _tabs, _splitter, _stock, _trail
+    global _marker_view, _playback, _stack, _tabs, _splitter, _stock, _trail, _hints
     from cammi import (ui_gcode, ui_graphs, ui_hider, ui_hints, ui_issues, ui_overlay, ui_playback,
                        ui_stock, ui_tabs, ui_time, ui_trail, views_3d)
     stack = ui_graphs.GraphStack(data, _path_view)
@@ -535,11 +750,11 @@ def _add_controls(dock, data, state=None):
     stack.on_change.append(_stock.on_recolor)
     stack.on_change.append(_trail.on_recolor)
     stack.on_seek = _playback.show_at
-    hints = ui_hints.MouseHints()
+    _hints = hints = ui_hints.MouseHints()
     stack.on_hint = hints.set_context
     _playback.row.addWidget(hints)          # right end of the playback row, near the navigation style button
     _playback.on_move.append(stack.set_cursor)
-    # Refresh button: do it after the current click is finished (the panel is rebuilt)
+    # Refresh button: do it after the current click is finished (its contents are rebuilt)
     _playback.btn_refresh.clicked.connect(lambda _=False: QtCore.QTimer.singleShot(0, refresh_workspace))
     _playback.install_shortcuts(dock.widget())
     from cammi import ui_minibar
@@ -615,8 +830,14 @@ def _add_controls(dock, data, state=None):
 
 def _cleanup(*args):
     """Stop playback and remove everything Cammi drew in the 3D view."""
-    global _path_view, _rapid_view, _marker_view, _playback, _stack, _tabs, _splitter, _stock, _trail
-    global _doc_name
+    global _path_view, _rapid_view, _marker_view, _playback, _stack, _tabs, _splitter, _stock, _trail, _hints
+    global _doc_name, _calculation
+    if _calculation is not None:
+        try:
+            _calculation.stop()
+        except Exception:
+            pass
+        _calculation = None
     _watch_document(False)
     _doc_name = None
     _save_dock_width()
@@ -635,6 +856,7 @@ def _cleanup(*args):
     _stack = None
     _tabs = None
     _splitter = None
+    _hints = None
     if _playback is not None:
         try:
             _playback.stop()
